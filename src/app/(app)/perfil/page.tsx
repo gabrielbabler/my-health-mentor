@@ -1,25 +1,44 @@
-import { asc } from "drizzle-orm";
-import { Clock, Send, User } from "lucide-react";
+import Link from "next/link";
+import { asc, eq } from "drizzle-orm";
+import { ChevronRight, Clock, HeartPulse, Send, User } from "lucide-react";
 import { AllowlistManager } from "@/components/allowlist-manager";
 import { PerfilControls } from "@/components/perfil-controls";
 import { Card, CardContent } from "@/components/ui/card";
 import { db } from "@/db";
-import { allowlistEntries } from "@/db/schema";
+import { allowlistEntries, healthProfiles } from "@/db/schema";
+import { PRIMARY_GOAL_LABELS } from "@/lib/domain/health-profile";
 import { requireMember } from "@/lib/session";
 
 export default async function PerfilPage() {
   const member = await requireMember();
 
-  const entries =
+  const [entries, [profile]] = await Promise.all([
     member.role === "admin"
-      ? await db
+      ? db
           .select({
             id: allowlistEntries.id,
             email: allowlistEntries.email,
           })
           .from(allowlistEntries)
           .orderBy(asc(allowlistEntries.createdAt))
-      : [];
+      : Promise.resolve([]),
+    db
+      .select({
+        primaryGoal: healthProfiles.primaryGoal,
+        currentWeightKg: healthProfiles.currentWeightKg,
+        heightCm: healthProfiles.heightCm,
+      })
+      .from(healthProfiles)
+      .where(eq(healthProfiles.memberId, member.id))
+      .limit(1),
+  ]);
+
+  const goalLabel =
+    profile?.primaryGoal && profile.primaryGoal in PRIMARY_GOAL_LABELS
+      ? PRIMARY_GOAL_LABELS[
+          profile.primaryGoal as keyof typeof PRIMARY_GOAL_LABELS
+        ]
+      : null;
 
   return (
     <div className="space-y-4 py-2">
@@ -60,6 +79,36 @@ export default async function PerfilPage() {
           </div>
         </CardContent>
       </Card>
+
+      {/* Editable Health Profile Card */}
+      <Link href="/perfil/editar" className="block">
+        <Card className="hover:border-primary/40 transition-colors">
+          <CardContent className="p-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-primary/10 text-primary flex items-center justify-center flex-shrink-0">
+                <HeartPulse className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold">Meu Perfil de Saúde</p>
+                <p className="text-xs text-on-surface-variant truncate">
+                  {profile
+                    ? [
+                        goalLabel,
+                        profile.currentWeightKg
+                          ? `${Number(profile.currentWeightKg)} kg`
+                          : null,
+                        profile.heightCm ? `${profile.heightCm} cm` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" • ") || "Preenchido — toque para editar"
+                    : "Não preenchido — toque para iniciar o assistente"}
+                </p>
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 text-on-surface-variant flex-shrink-0" />
+          </CardContent>
+        </Card>
+      </Link>
 
       {/* Telegram & Schedule Summary */}
       <Card>
