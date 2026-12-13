@@ -9,6 +9,7 @@ import {
 } from "@/db/schema";
 import { transcribeAudioNote } from "@/lib/ai/client";
 import { getWeekdayKey } from "@/lib/domain/plans";
+import { createWeeklyCheckin } from "@/lib/services/checkins";
 import {
   getDailyLog,
   getTodayDateString,
@@ -35,6 +36,65 @@ import {
   formatFullDietMessage,
   formatTodayTrainingMessage,
 } from "./formatters";
+
+const CHECKIN_TIMEOUT_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+interface CheckinFlowPayload {
+  weightKg?: number;
+  photoFileIds?: string[];
+}
+
+async function setBotState(
+  memberId: string,
+  state: string,
+  payload: CheckinFlowPayload = {},
+  expiresAt: Date | null = null
+) {
+  const [existing] = await db
+    .select({ id: telegramBotStates.id })
+    .from(telegramBotStates)
+    .where(eq(telegramBotStates.memberId, memberId))
+    .limit(1);
+
+  if (existing) {
+    await db
+      .update(telegramBotStates)
+      .set({
+        state,
+        payload: payload as unknown as Record<string, unknown>,
+        expiresAt,
+        updatedAt: new Date(),
+      })
+      .where(eq(telegramBotStates.memberId, memberId));
+    return;
+  }
+
+  await db.insert(telegramBotStates).values({
+    id: crypto.randomUUID(),
+    memberId,
+    state,
+    payload: payload as unknown as Record<string, unknown>,
+    expiresAt,
+  });
+}
+
+async function getActiveBotState(memberId: string) {
+  const [row] = await db
+    .select()
+    .from(telegramBotStates)
+    .where(eq(telegramBotStates.memberId, memberId))
+    .limit(1);
+
+  if (!row || row.state === "idle") return null;
+  if (row.expiresAt && row.expiresAt.getTime() < Date.now()) {
+    await setBotState(memberId, "idle", {}, null);
+    return null;
+  }
+  return {
+    state: row.state,
+    payload: (row.payload as unknown as CheckinFlowPayload) ?? {},
+  };
+}
 
 async function findMemberByChatId(chatId: string) {
   const [member] = await db
@@ -89,8 +149,169 @@ async function handleStartCommand(chatId: string, token: string) {
 
   await sendTelegramMessage({
     chatId,
-    text: "Conta vinculada com sucesso! Comandos rápidos:\n/hoje — resumo do dia\n/dieta — plano alimentar completo\n/treino — treino de hoje\n/peso 80,5 — registrar peso rápido\n/checkin — check-in semanal (Fase 4)\n/cancelar — sair de um fluxo ativo",
+    text: "Conta vinculada com sucesso! Comandos rápidos:\n/hoje — resumo do dia\n/dieta — plano alimentar completo\n/treino — treino de hoje\n/peso 80,5 — registrar peso rápido\n/checkin — iniciar check-in semanal guiado\n/cancelar — sair de um fluxo ativo",
   });
+}
+
+async function finalizeCheckinFlow(params: {
+  memberId: string;
+  chatId: string;
+  todayDate: string;
+  payload: CheckinFlowPayload;
+  notes: string | null;
+}) {
+  const weightKg = params.payload.weightKg;
+  if (!weightKg) {
+    await setBotState(params.memberId, "idle", {}, null);
+    return;
+  }
+
+  const photoIds = (params.payload.photoFileIds ?? []).slice(0, 3);
+  const downloadedPhotos: Array<{ bytes: Uint8Array; angleLabel: string | null }> =
+    [];
+  const angleLabels = ["Frente", "Lado", "Costas"];
+
+  for (let i = 0; i < photoIds.length; i++) {
+    try {
+      const bytes = await downloadTelegramFile(photoIds[i]);
+      downloadedPhotos.push({ bytes, angleLabel: angleLabels[i] ?? null });
+    } catch (error) {
+      console.warn("[telegram/checkin] Failed to download photo:", error);
+    }
+  }
+
+  await setBotState(params.memberId, "idle", {}, null);
+
+  const result = await createWeeklyCheckin({
+    memberId: params.memberId,
+    checkinDate: params.todayDate,
+    fastingWeightKg: weightKg,
+    notes: params.notes,
+    photos: downloadedPhotos,
+  });
+
+  const lines = [
+    `Check-in semanal salvo! (${weightKg.toFixed(1).replace(".", ",")} kg${
+      downloadedPhotos.length > 0
+        ? ` • ${downloadedPhotos.length} foto(s) salvas localmente`
+        : ""
+    })`,
+  ];
+
+  if (result.checkin.aiReviewPtBr) {
+    lines.push("", "ANÁLISE DO MENTOR:", result.checkin.aiReviewPtBr);
+  }
+  if (result.proposalCreated) {
+    lines.push(
+      "",
+      "Uma nova Proposta de Ajuste foi criada no app (aba Planos) para sua aprovação."
+    );
+  }
+
+  await sendTelegramMessage({
+    chatId: params.chatId,
+    text: lines.join("\n"),
+  });
+}
+
+async function handleCheckinState(params: {
+  memberId: string;
+  chatId: string;
+  todayDate: string;
+  state: string;
+  payload: CheckinFlowPayload;
+  content: string;
+  photoFileId: string | null;
+}) {
+  const lower = params.content.trim().toLowerCase();
+  const expiresAt = new Date(Date.now() + CHECKIN_TIMEOUT_MS);
+
+  if (params.state === "awaiting_weight") {
+    const parsed = Number(lower.replace(",", "."));
+    if (!Number.isFinite(parsed) || parsed < 25 || parsed > 350) {
+      await sendTelegramMessage({
+        chatId: params.chatId,
+        text: "Por favor, envie apenas o peso em jejum em kg (ex: 80,5) ou /cancelar.",
+      });
+      return;
+    }
+    await setBotState(
+      params.memberId,
+      "awaiting_photos",
+      { weightKg: parsed, photoFileIds: [] },
+      expiresAt
+    );
+    await sendTelegramMessage({
+      chatId: params.chatId,
+      text: "Peso anotado! Agora envie de 1 a 3 fotos de evolução (elas ficam salvas 100% no seu servidor, nunca enviadas para IA externa).\nQuando terminar, digite \"pronto\" ou \"pular\".",
+    });
+    return;
+  }
+
+  if (params.state === "awaiting_photos") {
+    const existingIds = params.payload.photoFileIds ?? [];
+    if (params.photoFileId) {
+      const nextIds = [...existingIds, params.photoFileId].slice(0, 3);
+      if (nextIds.length >= 3) {
+        await setBotState(
+          params.memberId,
+          "awaiting_notes",
+          { ...params.payload, photoFileIds: nextIds },
+          expiresAt
+        );
+        await sendTelegramMessage({
+          chatId: params.chatId,
+          text: "3 fotos recebidas! Quer deixar alguma nota sobre a semana (energia, sono, fome, cintura)? Ou digite \"pular\".",
+        });
+      } else {
+        await setBotState(
+          params.memberId,
+          "awaiting_photos",
+          { ...params.payload, photoFileIds: nextIds },
+          expiresAt
+        );
+        await sendTelegramMessage({
+          chatId: params.chatId,
+          text: `Foto ${nextIds.length}/3 recebida! Envie mais ou digite "pronto".`,
+        });
+      }
+      return;
+    }
+
+    if (lower === "pronto" || lower === "pular" || lower === "ok") {
+      await setBotState(
+        params.memberId,
+        "awaiting_notes",
+        params.payload,
+        expiresAt
+      );
+      await sendTelegramMessage({
+        chatId: params.chatId,
+        text: "Perfeito! Alguma nota sobre a semana (energia, sono, fome, cintura)? Ou digite \"pular\".",
+      });
+      return;
+    }
+
+    await sendTelegramMessage({
+      chatId: params.chatId,
+      text: "Envie uma foto, digite \"pronto\" para avançar ou /cancelar.",
+    });
+    return;
+  }
+
+  if (params.state === "awaiting_notes") {
+    const notes =
+      lower === "pular" || lower === "nao" || lower === "não"
+        ? null
+        : params.content.trim();
+    await finalizeCheckinFlow({
+      memberId: params.memberId,
+      chatId: params.chatId,
+      todayDate: params.todayDate,
+      payload: params.payload,
+      notes,
+    });
+  }
 }
 
 async function handleCallbackQuery(
@@ -191,7 +412,36 @@ export async function handleTelegramUpdate(update: TelegramUpdate) {
   const todayDate = getTodayDateString(member.timezone);
   const todayWeekday = getWeekdayKey(new Date());
 
-  // Handle voice note / audio transcription
+  if (rawText === "/cancelar") {
+    await setBotState(member.id, "idle", {}, null);
+    await sendTelegramMessage({
+      chatId,
+      text: "Fluxo cancelado. Pode continuar conversando normalmente!",
+    });
+    return;
+  }
+
+  const largestPhoto =
+    message.photo && message.photo.length > 0
+      ? message.photo[message.photo.length - 1]
+      : null;
+
+  // Check active multi-step flow (Weekly Check-in)
+  const activeState = await getActiveBotState(member.id);
+  if (activeState) {
+    await handleCheckinState({
+      memberId: member.id,
+      chatId,
+      todayDate,
+      state: activeState.state,
+      payload: activeState.payload,
+      content: rawText,
+      photoFileId: largestPhoto?.file_id ?? null,
+    });
+    return;
+  }
+
+  // Voice note / audio transcription
   let content = rawText;
   const audioFileId = message.voice?.file_id ?? message.audio?.file_id;
   if (!content && audioFileId) {
@@ -214,15 +464,16 @@ export async function handleTelegramUpdate(update: TelegramUpdate) {
 
   if (!content) return;
 
-  // Slash commands
-  if (content === "/cancelar") {
-    await db
-      .update(telegramBotStates)
-      .set({ state: "idle", payload: {}, expiresAt: null, updatedAt: new Date() })
-      .where(eq(telegramBotStates.memberId, member.id));
+  if (content === "/checkin") {
+    await setBotState(
+      member.id,
+      "awaiting_weight",
+      {},
+      new Date(Date.now() + CHECKIN_TIMEOUT_MS)
+    );
     await sendTelegramMessage({
       chatId,
-      text: "Fluxo cancelado. Pode continuar conversando normalmente!",
+      text: "Vamos fazer seu Check-in Semanal!\nQual foi seu peso em jejum hoje (em kg, ex: 80,5)?\n(Digite /cancelar a qualquer momento para sair.)",
     });
     return;
   }
@@ -290,14 +541,6 @@ export async function handleTelegramUpdate(update: TelegramUpdate) {
     await sendTelegramMessage({
       chatId,
       text: `Peso registrado: ${weight.toFixed(1).replace(".", ",")} kg (${todayDate}).`,
-    });
-    return;
-  }
-
-  if (content === "/checkin") {
-    await sendTelegramMessage({
-      chatId,
-      text: "O fluxo guiado completo de Check-in Semanal com fotos chega na Fase 4! Por enquanto você já pode registrar seu peso rápido com /peso 80,5.",
     });
     return;
   }

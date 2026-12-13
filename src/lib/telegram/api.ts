@@ -15,6 +15,7 @@ export interface TelegramUpdate {
     text?: string;
     voice?: { file_id: string; mime_type?: string };
     audio?: { file_id: string; mime_type?: string };
+    photo?: Array<{ file_id: string; width: number; height: number }>;
   };
   callback_query?: {
     id: string;
