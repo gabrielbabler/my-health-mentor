@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { asc, eq } from "drizzle-orm";
-import { ChevronRight, Clock, HeartPulse, Send, User } from "lucide-react";
+import { ChevronRight, HeartPulse, User } from "lucide-react";
 import { AllowlistManager } from "@/components/allowlist-manager";
 import { PerfilControls } from "@/components/perfil-controls";
+import { TelegramSettingsCard } from "@/components/telegram-settings-card";
 import { Card, CardContent } from "@/components/ui/card";
 import { db } from "@/db";
 import { allowlistEntries, healthProfiles } from "@/db/schema";
@@ -110,30 +111,20 @@ export default async function PerfilPage() {
         </Card>
       </Link>
 
-      {/* Telegram & Schedule Summary */}
-      <Card>
-        <CardContent className="p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-2 text-sm font-semibold">
-              <Send className="w-4 h-4 text-primary" />
-              Telegram
-            </span>
-            <span className="text-xs font-semibold text-tertiary">
-              {member.telegramChatId ? "Conectado" : "Integração na Fase 3"}
-            </span>
-          </div>
-
-          <div className="flex items-center justify-between text-xs text-on-surface-variant">
-            <span className="flex items-center gap-2">
-              <Clock className="w-4 h-4" />
-              Fuso horário padrão
-            </span>
-            <span className="font-medium text-on-surface">
-              {member.timezone}
-            </span>
-          </div>
-        </CardContent>
-      </Card>
+      {/* Telegram Linking & Schedules */}
+      <TelegramSettingsCard
+        telegramConnected={Boolean(member.telegramChatId)}
+        initialSettings={{
+          timezone: member.timezone,
+          digestEnabled: member.digestEnabled,
+          digestTime: member.digestTime,
+          eveningCheckinEnabled: member.eveningCheckinEnabled,
+          eveningCheckinTime: member.eveningCheckinTime,
+          weeklyCheckinEnabled: member.weeklyCheckinEnabled,
+          weeklyCheckinWeekday: member.weeklyCheckinWeekday,
+          weeklyCheckinTime: member.weeklyCheckinTime,
+        }}
+      />
 
       {/* Theme & Sign Out */}
       <PerfilControls />

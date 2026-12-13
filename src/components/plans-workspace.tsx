@@ -26,6 +26,7 @@ import {
   type TrainingPlanPayload,
   type WeekdayKey,
 } from "@/lib/domain/plans";
+import type { PlanProposalDTO } from "@/lib/services/proposals";
 import { cn } from "@/lib/utils";
 
 export interface StoredDietPlan {
@@ -402,6 +403,7 @@ export function PlansWorkspace({
   initialDiet,
   initialTraining,
   hasHealthProfile,
+  initialProposals = [],
 }: {
   initialDiet: {
     active: StoredDietPlan | null;
@@ -414,6 +416,7 @@ export function PlansWorkspace({
     archived: StoredTrainingPlan[];
   };
   hasHealthProfile: boolean;
+  initialProposals?: PlanProposalDTO[];
 }) {
   const router = useRouter();
   const [tab, setTab] = useState<"diet" | "training">("diet");
@@ -529,6 +532,41 @@ export function PlansWorkspace({
         type: "error",
         text: "Falha ao ativar plano.",
       });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleResolveProposal(
+    proposalId: string,
+    action: "approve" | "reject"
+  ) {
+    setBusyAction(`proposal-${proposalId}`);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/proposals/${proposalId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({
+          type: "error",
+          text: data.error ?? "Erro ao resolver proposta.",
+        });
+        return;
+      }
+      setFeedback({
+        type: "ok",
+        text:
+          action === "approve"
+            ? "Proposta aprovada! O novo plano está ativo e a versão anterior foi arquivada."
+            : "Proposta rejeitada. Seu plano atual foi mantido.",
+      });
+      router.refresh();
+    } catch {
+      setFeedback({ type: "error", text: "Falha ao processar proposta." });
     } finally {
       setBusyAction(null);
     }
@@ -652,6 +690,55 @@ export function PlansWorkspace({
           )}
         >
           {feedback.text}
+        </div>
+      )}
+
+      {/* Pending Mentor Plan Proposals */}
+      {initialProposals.length > 0 && (
+        <div className="space-y-2.5">
+          {initialProposals.map((proposal) => (
+            <Card
+              key={proposal.id}
+              className="border-tertiary/50 bg-surface-container-low"
+            >
+              <CardContent className="p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-tertiary/15 text-tertiary">
+                      Proposta Pendente •{" "}
+                      {proposal.planType === "diet" ? "Dieta" : "Treino"}
+                    </span>
+                    <p className="text-sm font-semibold mt-1.5">
+                      {proposal.summaryPtBr}
+                    </p>
+                  </div>
+                  <Sparkles className="w-5 h-5 text-tertiary flex-shrink-0" />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busyAction === `proposal-${proposal.id}`}
+                    onClick={() => handleResolveProposal(proposal.id, "reject")}
+                  >
+                    Rejeitar
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={busyAction === `proposal-${proposal.id}`}
+                    onClick={() =>
+                      handleResolveProposal(proposal.id, "approve")
+                    }
+                  >
+                    Aprovar Ajuste
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+          ))}
         </div>
       )}
 

@@ -173,3 +173,81 @@ export async function generateStructuredJson<T>(params: {
     `Não foi possível estruturar a resposta da IA com os provedores disponíveis. (${errors.join(" | ")})`
   );
 }
+
+/**
+ * Transcribes a Telegram voice note (.ogg / audio) using Gemini multimodal
+ * primary or Groq Whisper free-tier fallback.
+ */
+export async function transcribeAudioNote(params: {
+  audioBytes: Uint8Array;
+  mimeType?: string;
+}): Promise<string> {
+  const mimeType = params.mimeType ?? "audio/ogg";
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+
+  if (geminiKey) {
+    try {
+      const google = createGoogleGenerativeAI({ apiKey: geminiKey });
+      const modelId = process.env.AI_AUDIO_MODEL ?? "gemini-2.5-flash";
+      const result = await generateText({
+        model: google(modelId),
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Transcreva fielmente este áudio em português do Brasil (pt-BR). Retorne apenas o texto transcrito, sem comentários.",
+              },
+              {
+                type: "file",
+                data: params.audioBytes,
+                mediaType: mimeType,
+              },
+            ],
+          },
+        ],
+      });
+      if (result.text.trim()) {
+        return result.text.trim();
+      }
+    } catch (error) {
+      console.warn("[ai] Gemini audio transcription failed:", error);
+    }
+  }
+
+  const groqKey = process.env.GROQ_API_KEY?.trim();
+  if (groqKey) {
+    try {
+      const formData = new FormData();
+      const blob = new Blob([Buffer.from(params.audioBytes)], {
+        type: mimeType,
+      });
+      formData.append("file", blob, "voice.ogg");
+      formData.append("model", "whisper-large-v3-turbo");
+      formData.append("language", "pt");
+
+      const res = await fetch(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${groqKey}` },
+          body: formData,
+        }
+      );
+
+      if (res.ok) {
+        const data = (await res.json()) as { text?: string };
+        if (data.text?.trim()) {
+          return data.text.trim();
+        }
+      }
+    } catch (error) {
+      console.warn("[ai] Groq Whisper transcription failed:", error);
+    }
+  }
+
+  throw new AiUnavailableError(
+    "Não foi possível transcrever o áudio no momento. Tente enviar sua mensagem em texto."
+  );
+}
